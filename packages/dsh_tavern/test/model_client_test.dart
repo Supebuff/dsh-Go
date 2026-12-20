@@ -71,6 +71,70 @@ void main() {
     expect(sent('https://example.test/v1'), {'role': 'assistant', 'content': 'a'});
   });
 
+  group('gpt-5.4-mini token limits on the wire', () {
+    const model = 'gpt-5.4-mini';
+    const base = 'https://api.openai.com/v1';
+    const endpoint = '$base/chat/completions';
+    const fields = {'model': model, 'stream': true, 'temperature': 0.5};
+    const legacy = {...fields, 'max_tokens': 128};
+    final openAi = TavernModelConfig(apiKey: () async => null, deepseek: false, baseUrl: base, model: model);
+
+    Future<Map<String, Object?>> send(
+      TavernModelConfig channel,
+      Map<String, Object?> body, {
+      String? preparedUrl,
+    }) async {
+      late http.BaseRequest captured;
+      final client = _Client((request) async {
+        captured = request;
+        return _sse([]);
+      });
+      final cancellation = preparedUrl == null
+          ? ModelCancellation()
+          : ModelRequestContext(
+              cancellation: ModelCancellation(),
+              onUsageReport: (_) {},
+              preparedBody: true,
+              endpointOverride: Uri.parse(preparedUrl),
+            );
+      await TavernModelClient(clientFactory: () => client)
+          .generate(config: channel, body: body, cancellation: cancellation)
+          .drain<void>();
+      return jsonDecode(utf8.decode(await captured.finalize().toBytes())) as Map<String, Object?>;
+    }
+
+    test('normal and prepared requests use the final model and endpoint', () async {
+      const expected = {...fields, 'max_completion_tokens': 128};
+      expect(await send(openAi, const {'temperature': 0.5, 'max_tokens': 128}), expected);
+      final other = config(deepseek: false, baseUrl: 'https://example.test/v1');
+      expect(await send(other, legacy, preparedUrl: endpoint), expected);
+    });
+
+    test('an explicit completion limit wins, and a null legacy limit is removed', () async {
+      for (final limit in [64, null]) {
+        final body = {...legacy, 'max_completion_tokens': limit};
+        expect(await send(openAi, body, preparedUrl: endpoint), {...fields, 'max_completion_tokens': limit});
+        expect(body, {...legacy, 'max_completion_tokens': limit});
+      }
+      expect(await send(openAi, const {...fields, 'max_tokens': null}), fields);
+    });
+
+    test('other providers, schemes, paths and models keep max_tokens', () async {
+      for (final url in const [
+        'https://example.test/v1/chat/completions',
+        'http://api.openai.com/v1/chat/completions',
+        'https://api.openai.com/proxy/v1/chat/completions',
+        '$base/responses',
+      ]) {
+        expect(await send(openAi, legacy, preparedUrl: url), legacy, reason: url);
+      }
+      for (final other in ['gpt-4o-mini', 'gpt-5.4-mini-preview']) {
+        final body = {...legacy, 'model': other};
+        expect(await send(openAi, body, preparedUrl: endpoint), body);
+      }
+    });
+  });
+
   test('streams reasoning and text, then reads usage with empty choices', () async {
     late http.BaseRequest captured;
     final client = _Client((request) async {

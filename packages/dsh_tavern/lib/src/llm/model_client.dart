@@ -287,13 +287,23 @@ class TavernModelClient {
           !(cancellation is ModelRequestContext && cancellation.allowEmptyKey)) {
         throw const TavernModelException(TavernFailure.noKey, 'no_api_key');
       }
-      final payload = cancellation is ModelRequestContext && cancellation.preparedBody
+      var payload = cancellation is ModelRequestContext && cancellation.preparedBody
           ? body
           : prepareModelRequestBody(config, body);
-      final encodedBody = jsonEncode(payload);
       final uri = cancellation is ModelRequestContext && cancellation.endpointOverride != null
           ? cancellation.endpointOverride!
           : endpoint(config);
+      // Prepared requests can override both the configured model and endpoint.
+      if (uri.scheme == 'https' &&
+          uri.host == 'api.openai.com' &&
+          uri.path == '/v1/chat/completions' &&
+          payload['model'] == 'gpt-5.4-mini' &&
+          payload.containsKey('max_tokens')) {
+        payload = Map.of(payload);
+        final maxTokens = payload.remove('max_tokens');
+        if (maxTokens != null) payload.putIfAbsent('max_completion_tokens', () => maxTokens);
+      }
+      final encodedBody = jsonEncode(payload);
       for (var attempt = 0; ; attempt++) {
         try {
           await for (final delta in _generateAttempt(
