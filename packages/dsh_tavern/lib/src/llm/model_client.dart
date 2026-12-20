@@ -297,7 +297,7 @@ class TavernModelClient {
       if (uri.scheme == 'https' &&
           uri.host == 'api.openai.com' &&
           uri.path == '/v1/chat/completions' &&
-          payload['model'] == 'gpt-5.4-mini' &&
+          const {'gpt-5.4-mini', 'gpt-6-luna'}.contains(payload['model']) &&
           payload.containsKey('max_tokens')) {
         payload = Map.of(payload);
         final maxTokens = payload.remove('max_tokens');
