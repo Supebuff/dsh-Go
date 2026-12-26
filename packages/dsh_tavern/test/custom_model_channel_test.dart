@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:test/test.dart';
 
+import 'spreset_engine_test.dart' show SPresetHost, preset;
 import 'support/t24_engine_harness.dart' show t24Card, t24Preset;
 
 typedef _Json = Map<String, Object?>;
@@ -14,6 +15,98 @@ typedef _Json = Map<String, Object?>;
 // The production transport, prompt assembly, engine and stores run here. Only
 // the HTTP peer, clock and dice are supplied; no external service is contacted.
 void main() {
+  group('OpenAI token limits', () {
+    const base = 'https://api.openai.com/v1';
+    const endpoint = '$base/chat/completions';
+    const mini = 'gpt-5.4-mini';
+    const luna = 'gpt-6-luna';
+
+    for (final model in [mini, luna]) {
+      for (final stream in [false, true]) {
+        test('send forwards the preset limit for $model (stream=$stream)', () async {
+          const answer = {'content': 'answer'};
+          final wire = _Wire((_, _) => stream ? _sse([answer]) : _completion(answer));
+          final h = await _Fixture.open(_config(baseUrl: base, model: model), wire);
+          await h.engine.setPreset(ChatPreset({...t24Preset().raw, 'stream_openai': stream, 'openai_max_tokens': 123}));
+          expect(_done(await h.engine.send(h.chatId, 'Q').toList()).text, 'answer');
+          expect(wire.requests.single.url, Uri.parse(endpoint));
+          final sent = _body(wire.requests.single);
+          expect(sent['model'], model);
+          expect(sent['stream'], stream);
+          expect(sent['max_completion_tokens'], 123);
+          expect(sent, isNot(contains('max_tokens')));
+        });
+      }
+    }
+
+    test('SPreset can change the model and supply its own completion limit', () async {
+      final wire = _Wire((_, _) => _completion({'content': 'answer'}));
+      final h = await _Fixture.open(_config(baseUrl: base, model: 'gpt-4.1-mini'), wire);
+      final host = SPresetHost();
+      host.handler = (request) async {
+        if (request.stage != 'FinalRequestProcessing') return host.defaultEvaluate(request);
+        final body = _map(_map(request.arguments.single)['request']);
+        return TavernSPresetEvaluationResult(
+          requestId: request.requestId,
+          value: {...body, 'model': luna, 'max_completion_tokens': 512},
+        );
+      };
+      h.engine.scripts.attachHost(host);
+      await h.engine.setPreset(
+        preset({
+          'FinalRequestProcessing': {'enabled': true, 'script': 'fixture-limit'},
+        }, stream: false),
+      );
+      _done(await h.engine.send(h.chatId, 'Q').toList());
+      expect(host.requests.single, containsPair('max_tokens', 256));
+      final sent = _body(wire.requests.single);
+      expect(sent['model'], luna);
+      expect(sent['max_completion_tokens'], 512);
+      expect(sent, isNot(contains('max_tokens')));
+    });
+
+    Future<_Json> post(TavernModelConfig config, _Json body, {String? preparedUrl}) async {
+      final wire = _Wire((_, _) => _sse([]));
+      final cancellation = preparedUrl == null
+          ? ModelCancellation()
+          : ModelRequestContext(
+              cancellation: ModelCancellation(),
+              onUsageReport: (_) {},
+              preparedBody: true,
+              endpointOverride: Uri.parse(preparedUrl),
+            );
+      await wire.model.generate(config: config, body: body, cancellation: cancellation).drain<void>();
+      return _body(wire.requests.single);
+    }
+
+    const legacy = {'model': mini, 'stream': true, 'max_tokens': 128};
+    final openAi = _config(baseUrl: base, model: mini);
+    test('normal and prepared calls use the final model and endpoint without mutating the input', () async {
+      const expected = {'model': mini, 'stream': true, 'max_completion_tokens': 128};
+      expect(await post(openAi, const {'max_tokens': 128}), expected);
+      expect(await post(_config(), legacy, preparedUrl: endpoint), expected);
+      expect(await post(openAi, const {'max_tokens': null}), {'model': mini, 'stream': true});
+    });
+
+    test('other models, custom routes and DeepSeek keep max_tokens', () async {
+      for (final model in ['gpt-4.1-mini', 'gpt-5.4-mini-preview', 'gpt-6-luna-preview']) {
+        final body = {...legacy, 'model': model};
+        expect(await post(openAi, body, preparedUrl: endpoint), body);
+      }
+      for (final url in [
+        'https://proxy.invalid/v1/chat/completions',
+        'http://api.openai.com/v1/chat/completions',
+        '$base/responses',
+      ]) {
+        expect(await post(openAi, legacy, preparedUrl: url), legacy);
+      }
+      final deepseek = _config(baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', deepseek: true);
+      final sent = await post(deepseek, const {'max_tokens': 128});
+      expect(sent['max_tokens'], 128);
+      expect(sent, isNot(contains('max_completion_tokens')));
+    });
+  });
+
   test('generic local channels keep supplied Authorization with null and empty keys', () async {
     final wire = _Wire((_, _) => _completion({'role': 'assistant', 'content': 'local answer'}));
     final body = <String, Object?>{
